@@ -42,8 +42,29 @@ func SetRelayerCredentials(creds credentials.TransportCredentials) {
 	relayerCredentials = creds
 }
 
+// relayerRPCTimeout bounds each RPC to the relayer that has no deadline of its
+// own. Without it a lost response (for example a connection dropped by a
+// network blip without a FIN or RST reaching the witness) blocks the cashier
+// loop forever: the process stays up, so nothing restarts it.
+var relayerRPCTimeout = 30 * time.Second
+
 func dialRelayer(url string) (*grpc.ClientConn, error) {
-	return grpc.Dial(url, grpc.WithTransportCredentials(relayerCredentials))
+	return grpc.Dial(
+		url,
+		grpc.WithTransportCredentials(relayerCredentials),
+		grpc.WithUnaryInterceptor(relayerDeadlineInterceptor),
+	)
+}
+
+// relayerDeadlineInterceptor applies relayerRPCTimeout to a unary call whose
+// context has no deadline. A caller's own deadline is kept.
+func relayerDeadlineInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, relayerRPCTimeout)
+		defer cancel()
+	}
+	return invoker(ctx, method, req, reply, cc, opts...)
 }
 
 var (
@@ -98,6 +119,10 @@ type (
 		stop                   startStopFunc
 		disablePull            bool
 		useFinalizedBlock      bool
+		// submitTimeouts and checkTimeouts order the transfers whose last
+		// relayer Submit / Check timed out behind the others.
+		submitTimeouts timeoutQueue
+		checkTimeouts  timeoutQueue
 	}
 	calcConfirmHeightFunc func(startHeight uint64, count uint16) (uint64, uint64, error)
 	pullTransfersFunc     func(startHeight uint64, endHeight uint64) ([]AbstractTransfer, error)
@@ -411,8 +436,18 @@ func (tc *tokenCashierBase) SubmitTransfers() error {
 // ProcessStales run every cycle.
 func (tc *tokenCashierBase) submitEach(relayer services.RelayServiceClient, transfers []AbstractTransfer) {
 	fresh := map[uint64][]AbstractTransfer{}
-	for _, transfer := range transfers {
-		if err := tc.submitTransfer(relayer, transfer, fresh); err != nil {
+	transfers = tc.submitTimeouts.order(transfers)
+	for i, transfer := range transfers {
+		err := tc.submitTransfer(relayer, transfer, fresh)
+		if tc.submitTimeouts.note(transfer, err) {
+			// The connection is likely dead and every later call on it
+			// would wait out the full timeout too. Leave the rest ready
+			// for the next cycle, which dials a fresh connection.
+			log.Printf("failed to submit transfer (%s, %s, %s): %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
+			log.Printf("relayer timed out, deferring %d transfer(s) to the next cycle\n", len(transfers)-i-1)
+			return
+		}
+		if err != nil {
 			log.Printf("failed to submit transfer (%s, %s, %s): %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
 		}
 	}
@@ -551,13 +586,25 @@ func (tc *tokenCashierBase) CheckTransfers() error {
 	defer conn.Close()
 	relayer := services.NewRelayServiceClient(conn)
 
-	for _, transfer := range transfersToSettle {
+	var checkErr error
+	transfersToSettle = tc.checkTimeouts.order(transfersToSettle)
+	for i, transfer := range transfersToSettle {
 		response, err := relayer.Check(
 			context.Background(),
 			&services.CheckRequest{Id: transfer.ID()},
 		)
+		if tc.checkTimeouts.note(transfer, err) {
+			// Likely a dead connection: stop here, the next cycle dials a
+			// fresh one and tries this transfer after the others.
+			return errors.Wrapf(err, "relayer timed out, deferring %d check(s) to the next cycle", len(transfersToSettle)-i)
+		}
 		if err != nil {
-			return errors.Wrap(err, "failed to check with relayer")
+			// One failing transfer must not block the checks behind it.
+			log.Printf("failed to check transfer (%s, %s, %s) with relayer: %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
+			if checkErr == nil {
+				checkErr = errors.Wrap(err, "failed to check with relayer")
+			}
+			continue
 		}
 		if response.Status == services.Status_SETTLED {
 			if err := tc.recorder.SettleTransfer(transfer); err != nil {
@@ -565,7 +612,7 @@ func (tc *tokenCashierBase) CheckTransfers() error {
 			}
 		}
 	}
-	return nil
+	return checkErr
 }
 
 func (tc *tokenCashierBase) fetchTransfers(count uint16) error {
