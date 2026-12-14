@@ -42,8 +42,29 @@ func SetRelayerCredentials(creds credentials.TransportCredentials) {
 	relayerCredentials = creds
 }
 
+// relayerRPCTimeout bounds each RPC to the relayer that has no deadline of its
+// own. Without it a lost response (for example a connection dropped by a
+// network blip without a FIN or RST reaching the witness) blocks the cashier
+// loop forever: the process stays up, so nothing restarts it.
+var relayerRPCTimeout = 30 * time.Second
+
 func dialRelayer(url string) (*grpc.ClientConn, error) {
-	return grpc.Dial(url, grpc.WithTransportCredentials(relayerCredentials))
+	return grpc.Dial(
+		url,
+		grpc.WithTransportCredentials(relayerCredentials),
+		grpc.WithUnaryInterceptor(relayerDeadlineInterceptor),
+	)
+}
+
+// relayerDeadlineInterceptor applies relayerRPCTimeout to a unary call whose
+// context has no deadline. A caller's own deadline is kept.
+func relayerDeadlineInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, relayerRPCTimeout)
+		defer cancel()
+	}
+	return invoker(ctx, method, req, reply, cc, opts...)
 }
 
 var (
