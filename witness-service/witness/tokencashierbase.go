@@ -24,8 +24,10 @@ import (
 	"github.com/iotexproject/ioTube/witness-service/version"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // maxStaleHeightsPerCycle bounds how many relayer-reported stale heights a
@@ -432,9 +434,16 @@ func (tc *tokenCashierBase) SubmitTransfers() error {
 // ProcessStales run every cycle.
 func (tc *tokenCashierBase) submitEach(relayer services.RelayServiceClient, transfers []AbstractTransfer) {
 	fresh := map[uint64][]AbstractTransfer{}
-	for _, transfer := range transfers {
+	for i, transfer := range transfers {
 		if err := tc.submitTransfer(relayer, transfer, fresh); err != nil {
 			log.Printf("failed to submit transfer (%s, %s, %s): %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
+			if status.Code(errors.Cause(err)) == codes.DeadlineExceeded {
+				// The connection is likely dead and every later call on it
+				// would wait out the full timeout too. Leave the rest ready
+				// for the next cycle, which dials a fresh connection.
+				log.Printf("relayer timed out, deferring %d transfer(s) to the next cycle\n", len(transfers)-i-1)
+				return
+			}
 		}
 	}
 }
