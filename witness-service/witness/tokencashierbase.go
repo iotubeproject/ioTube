@@ -24,10 +24,8 @@ import (
 	"github.com/iotexproject/ioTube/witness-service/version"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
 // maxStaleHeightsPerCycle bounds how many relayer-reported stale heights a
@@ -121,10 +119,10 @@ type (
 		stop                   startStopFunc
 		disablePull            bool
 		useFinalizedBlock      bool
-		// submitTimedOut and checkTimedOut hold the transfers whose last
-		// relayer Submit / Check timed out; they go last in the next cycle.
-		submitTimedOut map[string]struct{}
-		checkTimedOut  map[string]struct{}
+		// submitTimeouts and checkTimeouts order the transfers whose last
+		// relayer Submit / Check timed out behind the others.
+		submitTimeouts timeoutQueue
+		checkTimeouts  timeoutQueue
 	}
 	calcConfirmHeightFunc func(startHeight uint64, count uint16) (uint64, uint64, error)
 	pullTransfersFunc     func(startHeight uint64, endHeight uint64) ([]AbstractTransfer, error)
@@ -438,10 +436,10 @@ func (tc *tokenCashierBase) SubmitTransfers() error {
 // ProcessStales run every cycle.
 func (tc *tokenCashierBase) submitEach(relayer services.RelayServiceClient, transfers []AbstractTransfer) {
 	fresh := map[uint64][]AbstractTransfer{}
-	transfers = timedOutLast(transfers, &tc.submitTimedOut)
+	transfers = tc.submitTimeouts.order(transfers)
 	for i, transfer := range transfers {
 		err := tc.submitTransfer(relayer, transfer, fresh)
-		if noteTimeout(&tc.submitTimedOut, transfer, err) {
+		if tc.submitTimeouts.note(transfer, err) {
 			// The connection is likely dead and every later call on it
 			// would wait out the full timeout too. Leave the rest ready
 			// for the next cycle, which dials a fresh connection.
@@ -453,52 +451,6 @@ func (tc *tokenCashierBase) submitEach(relayer services.RelayServiceClient, tran
 			log.Printf("failed to submit transfer (%s, %s, %s): %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
 		}
 	}
-}
-
-func transferKey(t AbstractTransfer) string {
-	return t.Cashier().String() + "/" + t.Index().String()
-}
-
-// timedOutLast returns transfers with the ones in *timedOut moved to the end,
-// keeping the order otherwise, and forgets entries that are no longer listed.
-// A transfer whose relayer call keeps timing out therefore cannot stop the
-// transfers behind it from being processed in later cycles.
-func timedOutLast(transfers []AbstractTransfer, timedOut *map[string]struct{}) []AbstractTransfer {
-	if *timedOut == nil {
-		*timedOut = map[string]struct{}{}
-	}
-	listed := make(map[string]struct{}, len(transfers))
-	ordered := make([]AbstractTransfer, 0, len(transfers))
-	var last []AbstractTransfer
-	for _, t := range transfers {
-		key := transferKey(t)
-		listed[key] = struct{}{}
-		if _, ok := (*timedOut)[key]; ok {
-			last = append(last, t)
-		} else {
-			ordered = append(ordered, t)
-		}
-	}
-	for key := range *timedOut {
-		if _, ok := listed[key]; !ok {
-			delete(*timedOut, key)
-		}
-	}
-	return append(ordered, last...)
-}
-
-// noteTimeout records whether the relayer call for t timed out and reports it.
-func noteTimeout(timedOut *map[string]struct{}, t AbstractTransfer, err error) bool {
-	key := transferKey(t)
-	if err != nil && status.Code(errors.Cause(err)) == codes.DeadlineExceeded {
-		if *timedOut == nil {
-			*timedOut = map[string]struct{}{}
-		}
-		(*timedOut)[key] = struct{}{}
-		return true
-	}
-	delete(*timedOut, key)
-	return false
 }
 
 func (tc *tokenCashierBase) submitTransfer(relayer services.RelayServiceClient, transfer AbstractTransfer, fresh map[uint64][]AbstractTransfer) error {
@@ -634,15 +586,25 @@ func (tc *tokenCashierBase) CheckTransfers() error {
 	defer conn.Close()
 	relayer := services.NewRelayServiceClient(conn)
 
-	transfersToSettle = timedOutLast(transfersToSettle, &tc.checkTimedOut)
-	for _, transfer := range transfersToSettle {
+	var checkErr error
+	transfersToSettle = tc.checkTimeouts.order(transfersToSettle)
+	for i, transfer := range transfersToSettle {
 		response, err := relayer.Check(
 			context.Background(),
 			&services.CheckRequest{Id: transfer.ID()},
 		)
-		noteTimeout(&tc.checkTimedOut, transfer, err)
+		if tc.checkTimeouts.note(transfer, err) {
+			// Likely a dead connection: stop here, the next cycle dials a
+			// fresh one and tries this transfer after the others.
+			return errors.Wrapf(err, "relayer timed out, deferring %d check(s) to the next cycle", len(transfersToSettle)-i)
+		}
 		if err != nil {
-			return errors.Wrap(err, "failed to check with relayer")
+			// One failing transfer must not block the checks behind it.
+			log.Printf("failed to check transfer (%s, %s, %s) with relayer: %v\n", transfer.Cashier(), transfer.Token(), transfer.Index().String(), err)
+			if checkErr == nil {
+				checkErr = errors.Wrap(err, "failed to check with relayer")
+			}
+			continue
 		}
 		if response.Status == services.Status_SETTLED {
 			if err := tc.recorder.SettleTransfer(transfer); err != nil {
@@ -650,7 +612,7 @@ func (tc *tokenCashierBase) CheckTransfers() error {
 			}
 		}
 	}
-	return nil
+	return checkErr
 }
 
 func (tc *tokenCashierBase) fetchTransfers(count uint16) error {

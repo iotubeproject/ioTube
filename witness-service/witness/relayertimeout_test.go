@@ -288,3 +288,114 @@ func TestProcessRunsStalesAfterCheckFailure(t *testing.T) {
 		t.Fatalf("calls %v, want the heartbeat even after a failed check", c.calls)
 	}
 }
+
+func queueTransfer(token string, index uint64) *Transfer {
+	tr := sampleTransfer()
+	tr.token = common.HexToAddress(token)
+	tr.index = index
+	return tr
+}
+
+func indexes(ts []AbstractTransfer) []string {
+	var out []string
+	for _, t := range ts {
+		out = append(out, t.Token().String()[len(t.Token().String())-2:]+"/"+t.Index().String())
+	}
+	return out
+}
+
+func TestTimeoutQueueNoStarvation(t *testing.T) {
+	timeout := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	a, b, c := queueTransfer("0x70", 1), queueTransfer("0x70", 2), queueTransfer("0x70", 3)
+	all := []AbstractTransfer{a, b, c}
+	var q timeoutQueue
+
+	// A keeps timing out; B times out once and then recovers. Each cycle
+	// stops at its first timeout.
+	cycle := func(timesOut map[AbstractTransfer]bool) []string {
+		var tried []AbstractTransfer
+		for _, tr := range q.order(all) {
+			tried = append(tried, tr)
+			var err error
+			if timesOut[tr] {
+				err = timeout
+			}
+			if q.note(tr, err) {
+				break
+			}
+		}
+		return indexes(tried)
+	}
+	steps := []struct {
+		timesOut map[AbstractTransfer]bool
+		want     []string
+	}{
+		// A times out first and goes to the back.
+		{map[AbstractTransfer]bool{a: true, b: true}, []string{"70/1"}},
+		// B is now first, times out, and goes behind A.
+		{map[AbstractTransfer]bool{a: true, b: true}, []string{"70/2"}},
+		// C runs first; A (older timeout) is retried and stops the cycle.
+		{map[AbstractTransfer]bool{a: true}, []string{"70/3", "70/1"}},
+		// A is behind B now, so the recovered B is reached and cleared.
+		{map[AbstractTransfer]bool{a: true}, []string{"70/3", "70/2", "70/1"}},
+		// B is back in its original place; A stays last.
+		{map[AbstractTransfer]bool{a: true}, []string{"70/2", "70/3", "70/1"}},
+	}
+	for i, s := range steps {
+		if got := cycle(s.timesOut); !reflect.DeepEqual(got, s.want) {
+			t.Fatalf("cycle %d tried %v, want %v", i, got, s.want)
+		}
+	}
+
+	// Same cashier and index, different token: tracked separately.
+	x, y := queueTransfer("0x71", 7), queueTransfer("0x72", 7)
+	var q2 timeoutQueue
+	q2.note(x, timeout)
+	if got := indexes(q2.order([]AbstractTransfer{x, y})); !reflect.DeepEqual(got, []string{"72/7", "71/7"}) {
+		t.Fatalf("order %v, want only the 0x71 transfer deferred", got)
+	}
+}
+
+// errCheckRelayer fails Check for one transfer ID with a non-timeout error.
+type errCheckRelayer struct {
+	services.UnimplementedRelayServiceServer
+	badID []byte
+}
+
+func (r *errCheckRelayer) Check(_ context.Context, req *services.CheckRequest) (*services.CheckResponse, error) {
+	if bytes.Equal(req.Id, r.badID) {
+		return nil, status.Error(codes.NotFound, "no such transfer")
+	}
+	return &services.CheckResponse{Status: services.Status_SETTLED}, nil
+}
+
+func TestCheckTransfersContinuesPastErrors(t *testing.T) {
+	var stored []AbstractTransfer
+	for i := uint64(1); i <= 3; i++ {
+		tr := sampleTransfer()
+		tr.index = i
+		tr.SetID(common.BigToHash(new(big.Int).SetUint64(i)))
+		stored = append(stored, tr)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	services.RegisterRelayServiceServer(srv, &errCheckRelayer{badID: stored[0].ID()})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	rec := &settleRecorder{toSettle: stored}
+	tc := &tokenCashierBase{
+		recorder:            rec,
+		relayerURL:          lis.Addr().String(),
+		cashierContractAddr: util.ETHAddressToAddress(common.HexToAddress("0xc1")),
+	}
+	if err := tc.CheckTransfers(); err == nil {
+		t.Fatal("want the error for transfer 1 reported")
+	}
+	if !reflect.DeepEqual(rec.settled, []uint64{2, 3}) {
+		t.Fatalf("settled %v, want 2 and 3 despite the error on 1", rec.settled)
+	}
+}
