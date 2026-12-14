@@ -1,6 +1,7 @@
 package witness
 
 import (
+	"bytes"
 	"context"
 	"math/big"
 	"net"
@@ -160,5 +161,130 @@ func TestSubmitEachStopsAfterRelayerTimeout(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rec.confirmed, []uint64{1}) {
 		t.Fatalf("confirmed %v, want only 1", rec.confirmed)
+	}
+
+	// 2 keeps timing out: the next cycles try it last, so 3 and 4 still go
+	// through, and each cycle stops at most once.
+	for cycle := 0; cycle < 2; cycle++ {
+		relayer.submitted, rec.confirmed = nil, nil
+		tc.submitEach(relayer, stored)
+		if !reflect.DeepEqual(relayer.submitted, []int64{1, 3, 4, 2}) {
+			t.Fatalf("cycle %d submitted %v, want 2 last", cycle, relayer.submitted)
+		}
+		if !reflect.DeepEqual(rec.confirmed, []uint64{1, 3, 4}) {
+			t.Fatalf("cycle %d confirmed %v", cycle, rec.confirmed)
+		}
+	}
+
+	// Once 2 answers again it is forgotten and the original order returns.
+	relayer.timeoutIndex = 0
+	relayer.submitted = nil
+	tc.submitEach(relayer, stored)
+	relayer.submitted = nil
+	tc.submitEach(relayer, stored)
+	if !reflect.DeepEqual(relayer.submitted, []int64{1, 2, 3, 4}) {
+		t.Fatalf("submitted %v after recovery, want original order", relayer.submitted)
+	}
+}
+
+// slowCheckRelayer never answers Check for one transfer ID.
+type slowCheckRelayer struct {
+	services.UnimplementedRelayServiceServer
+	slowID  []byte
+	release chan struct{}
+}
+
+func (r *slowCheckRelayer) Check(ctx context.Context, req *services.CheckRequest) (*services.CheckResponse, error) {
+	if bytes.Equal(req.Id, r.slowID) {
+		select {
+		case <-ctx.Done():
+		case <-r.release:
+		}
+	}
+	return &services.CheckResponse{Status: services.Status_SETTLED}, nil
+}
+
+type settleRecorder struct {
+	AbstractRecorder
+	toSettle []AbstractTransfer
+	settled  []uint64
+}
+
+func (r *settleRecorder) TransfersToSettle(string) ([]AbstractTransfer, error) {
+	return r.toSettle, nil
+}
+
+func (r *settleRecorder) SettleTransfer(t AbstractTransfer) error {
+	r.settled = append(r.settled, t.Index().Uint64())
+	return nil
+}
+
+func TestCheckTransfersTriesTimedOutLast(t *testing.T) {
+	var stored []AbstractTransfer
+	for i := uint64(1); i <= 3; i++ {
+		tr := sampleTransfer()
+		tr.index = i
+		tr.SetID(common.BigToHash(new(big.Int).SetUint64(i)))
+		stored = append(stored, tr)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	relayer := &slowCheckRelayer{slowID: stored[0].ID(), release: make(chan struct{})}
+	services.RegisterRelayServiceServer(srv, relayer)
+	go srv.Serve(lis)
+	t.Cleanup(func() {
+		close(relayer.release)
+		srv.Stop()
+	})
+	old := relayerRPCTimeout
+	relayerRPCTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { relayerRPCTimeout = old })
+
+	rec := &settleRecorder{toSettle: stored}
+	tc := &tokenCashierBase{
+		recorder:            rec,
+		relayerURL:          lis.Addr().String(),
+		cashierContractAddr: util.ETHAddressToAddress(common.HexToAddress("0xc1")),
+	}
+	if err := tc.CheckTransfers(); err == nil {
+		t.Fatal("first cycle: want the timeout on 1")
+	}
+	if len(rec.settled) != 0 {
+		t.Fatalf("first cycle settled %v", rec.settled)
+	}
+	rec.settled = nil
+	if err := tc.CheckTransfers(); err == nil {
+		t.Fatal("second cycle: want the timeout on 1 again")
+	}
+	if !reflect.DeepEqual(rec.settled, []uint64{2, 3}) {
+		t.Fatalf("second cycle settled %v, want 2 and 3 before the slow 1", rec.settled)
+	}
+}
+
+type orderCashier struct {
+	TokenCashier
+	calls []string
+}
+
+func (c *orderCashier) ID() string                 { return "fake" }
+func (c *orderCashier) PullTransfers(uint16) error { c.calls = append(c.calls, "pull"); return nil }
+func (c *orderCashier) SubmitTransfers() error     { c.calls = append(c.calls, "submit"); return nil }
+func (c *orderCashier) CheckTransfers() error {
+	c.calls = append(c.calls, "check")
+	return errors.New("check failed")
+}
+func (c *orderCashier) ProcessStales() error { c.calls = append(c.calls, "stales"); return nil }
+
+func TestProcessRunsStalesAfterCheckFailure(t *testing.T) {
+	c := &orderCashier{}
+	s := &service{cashiers: []TokenCashier{c}, batchSize: 1}
+	if err := s.process(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.calls, []string{"pull", "submit", "check", "stales"}) {
+		t.Fatalf("calls %v, want the heartbeat even after a failed check", c.calls)
 	}
 }

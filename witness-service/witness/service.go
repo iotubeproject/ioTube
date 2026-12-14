@@ -92,8 +92,10 @@ func (s *service) process() error {
 			continue
 		}
 		if err := cashier.CheckTransfers(); err != nil {
+			// Still run ProcessStales: it carries the heartbeat and the
+			// stale-height recovery, which must not stop because one
+			// settlement check failed.
 			log.Println(errors.Wrapf(err, "failed to check transfers for %s", cashier.ID()))
-			continue
 		}
 		if err := cashier.ProcessStales(); err != nil {
 			log.Println(errors.Wrapf(err, "failed to process stales for %s", cashier.ID()))
